@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -53,7 +53,12 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    // Said once per value: a title that re-asserts its interval at every
+    // frame must not write a line (and its formatting and file write on the
+    // frame's thread) every frame.
+    if say_interval(&SAID_INTERVAL, interval) {
+        tracing::info!(?interval, "frame interval: asked by the title");
+    }
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -66,6 +71,16 @@ pub(crate) extern "system" fn set_interval(
         first,
     });
     S_OK
+}
+
+/// The interval last said (microseconds; `u32::MAX` before any).
+static SAID_INTERVAL: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether `interval` differs from the one last said, remembering it. The
+/// microseconds of a millisecond clock stay far below the sentinel.
+fn say_interval(said: &AtomicU32, interval: Duration) -> bool {
+    let micros = interval.as_micros().min(u128::from(u32::MAX - 1)) as u32;
+    said.swap(micros, Ordering::Relaxed) != micros
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
@@ -193,6 +208,21 @@ pub(crate) extern "system" fn wait(
         "frame wait: returned"
     );
     hr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicU32, Duration, say_interval};
+
+    #[test]
+    fn the_frame_interval_is_said_once_per_value() {
+        let said = AtomicU32::new(u32::MAX);
+        assert!(say_interval(&said, Duration::from_micros(16_667)));
+        assert!(!say_interval(&said, Duration::from_micros(16_667)));
+        assert!(say_interval(&said, Duration::from_micros(33_333)));
+        // A switch back is a change too.
+        assert!(say_interval(&said, Duration::from_micros(16_667)));
+    }
 }
 
 /// Device method: no statistics are kept, so none are returned.

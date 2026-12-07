@@ -378,13 +378,40 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     })
 }
 
+/// The least installed RAM (GiB) that leaves room for earlier runs' drawn
+/// pipelines to stay resident. At or below it an 8 GiB PC's memory is
+/// already filled by the title and the layer's own host copies, so a
+/// retained subset only sends the run to the page file, which is the
+/// hitching this cache removes on the PCs it is meant for (16-32 GiB).
+const DRAWN_RESIDENCY_LEAST_GIB: u64 = 8;
+
+/// Whether installed RAM leaves room for the drawn pipelines' residency:
+/// unknown RAM counts as room, as everywhere else here.
+fn drawn_residency_ram_ok(ram_gib: Option<u64>) -> bool {
+    ram_gib.is_none_or(|gb| gb > DRAWN_RESIDENCY_LEAST_GIB)
+}
+
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        let asked = std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok();
+        let wanted = parse_keep_drawn_pipelines(asked.as_deref());
+        // A value given is the user's own choice; unset, it is on only on a
+        // PC whose memory has room for it (an 8 GiB PC does not).
+        let set = asked.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let ram = total_ram_gib();
+        let on = !preload && wanted && (set || drawn_residency_ram_ok(ram));
+        if !preload && wanted && !on {
+            tracing::info!(
+                ram_gib = ?ram,
+                "pipelines: not keeping earlier runs' drawn graphics pipelines resident on this PC's memory \
+                 (LARP_KEEP_DRAWN_PIPELINES=1 keeps them)"
+            );
+        }
+        on
     })
 }
 
@@ -1861,9 +1888,17 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// The most workers a PC's memory lets compile at once.
+///
+/// Each worker adds about 0.5 GB to the process while compiling, and the
+/// measured cold-cache set reached 9.9 GB private with eight of them. An
+/// 8 GiB PC (the smallest supported) compiles two at a time and a 12 GiB
+/// one three, leaving the title and the layer's own copies their room
+/// instead of paging during the menu hold.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
+        Some(gb) if gb <= 8 => 2,
+        Some(gb) if gb <= 12 => 3,
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
@@ -2269,6 +2304,10 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
         assert_eq!(default_workers_for(12, None), 8);
+        // The smallest Windows PCs compile two at a time, 12 GiB three.
+        assert_eq!(default_workers_for(12, Some(8)), 2);
+        assert_eq!(default_workers_for(12, Some(7)), 2);
+        assert_eq!(default_workers_for(12, Some(12)), 3);
         // A large PC keeps what it had without the cap.
         assert_eq!(default_workers_for(32, Some(63)), 16);
         assert_eq!(default_workers_for(32, Some(127)), 24);
@@ -2330,6 +2369,8 @@ mod tests {
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
+        assert_eq!(hold_workers_for(12, Some(8)), 2);
+        assert_eq!(hold_workers_for(12, Some(12)), 3);
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
@@ -2372,6 +2413,17 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn drawn_pipeline_residency_is_not_default_on_for_an_eight_gib_pc() {
+        assert!(!drawn_residency_ram_ok(Some(8)));
+        assert!(!drawn_residency_ram_ok(Some(7)));
+        assert!(drawn_residency_ram_ok(Some(12)));
+        assert!(drawn_residency_ram_ok(Some(16)));
+        assert!(drawn_residency_ram_ok(Some(32)));
+        // RAM that cannot be read keeps the old default: on.
+        assert!(drawn_residency_ram_ok(None));
     }
 
     #[test]
